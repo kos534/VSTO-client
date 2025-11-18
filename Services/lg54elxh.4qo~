@@ -1,0 +1,530 @@
+using my_addin.Core;
+using my_addin.Models;
+using my_addin.Utils;
+using Newtonsoft.Json;
+using System;
+using System.IO;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Tasks;
+
+namespace my_addin.Services
+{
+    /// <summary>
+    /// Local license service that validates licenses using local files instead of remote API
+    /// </summary>
+    public class LocalLicenseService : ILicenseService
+    {
+        private readonly IErrorHandlerService _errorHandler;
+        private bool _isLicensed;
+        private string _currentLicenseKey;
+        private readonly string _licenseDataPath;
+        private readonly string _licenseFilePath;
+        private readonly string _publicKeyPath;
+
+        public bool IsLicensed => _isLicensed;
+        public string CurrentLicenseKey => _currentLicenseKey;
+
+        public event EventHandler<bool> LicenseStateChanged;
+        private readonly HttpClient _httpClient;
+
+        public LocalLicenseService(IErrorHandlerService errorHandler)
+        {
+            _errorHandler = errorHandler ?? throw new ArgumentNullException(nameof(errorHandler));
+            
+            // Use a static location - ProgramData for license files
+            var staticLicenseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Expresto", "PowerPointAddIn");
+            
+            // Create directory if it doesn't exist
+            if (!Directory.Exists(staticLicenseDir))
+            {
+                Directory.CreateDirectory(staticLicenseDir);
+            }
+            
+            _licenseDataPath = Path.Combine(staticLicenseDir, "license.json");
+            _licenseFilePath = Path.Combine(staticLicenseDir, "license.key");
+            
+            // Public key location - in the same directory as license files
+            _publicKeyPath = Path.Combine(staticLicenseDir, "public.xml");
+            
+            _isLicensed = false;
+            _currentLicenseKey = string.Empty;
+
+            _httpClient = new HttpClient
+            {
+                Timeout = TimeSpan.FromSeconds(3)
+            };
+        }
+
+        public async Task<LicenseValidationResult> ValidateLicenseAsync(string licenseKey)
+        {
+            try
+            {
+                _errorHandler.LogInfo($"Validating license key locally: {licenseKey}");
+
+                // Simulate async operation
+                await Task.Delay(100);
+
+                // Validate license using RSA and Machine ID
+                bool isValid = ValidateLicenseWithMachineId(licenseKey, out string errorMessage);
+
+                if (isValid)
+                {
+                    var validationResult = new LicenseValidationResult
+                    {
+                        IsValid = true,
+                        LicenseKey = licenseKey,
+                        ProductType = "Expresto PowerPoint Add-in",
+                        Features = new string[] { "PowerPoint Tools", "Color Palette", "All Features" },
+                        ExpiresAt = DateTime.UtcNow.AddYears(10), // 10 years from now
+                        MaxDevices = 1,
+                        UsedDevices = 1
+                    };
+
+                    _isLicensed = true;
+                    _currentLicenseKey = licenseKey;
+                    SaveLicenseData(validationResult);
+                    SaveLicenseKeyToFile(licenseKey);
+                    OnLicenseStateChanged(true);
+
+                    _errorHandler.LogInfo($"License validation successful - Machine ID validated");
+                    return validationResult;
+                }
+                else
+                {
+                    _errorHandler.LogWarning($"License validation failed: {errorMessage}");
+                    return new LicenseValidationResult
+                    {
+                        IsValid = false,
+                        ErrorMessage = errorMessage ?? "Invalid license key. The license key does not match this machine."
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error validating license");
+                return new LicenseValidationResult
+                {
+                    IsValid = false,
+                    ErrorMessage = "An error occurred while validating the license."
+                };
+            }
+        }
+
+        public async Task<bool> ActivateLicenseAsync(string licenseKey)
+        {
+            try
+            {
+                _errorHandler.LogInfo($"Activating license key locally: {licenseKey}");
+                
+                // Simulate async operation
+                await Task.Delay(100);
+
+                // Validate license using RSA and Machine ID
+                bool isValid = ValidateLicenseWithMachineId(licenseKey, out string errorMessage);
+
+                if (isValid)
+                {
+                    _isLicensed = true;
+                    _currentLicenseKey = licenseKey;
+                    SaveLicenseKeyToFile(licenseKey);
+                    OnLicenseStateChanged(true);
+                    _errorHandler.LogInfo($"License activated successfully - Machine ID validated");
+                    return true;
+                }
+                else
+                {
+                    _errorHandler.LogWarning($"License activation failed: {errorMessage}");
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error activating license");
+                return false;
+            }
+        }
+
+        public async Task<bool> DeactivateLicenseAsync(string licenseKey)
+        {
+            try
+            {
+                _errorHandler.LogInfo($"Deactivating license key locally: {licenseKey}");
+                
+                // Simulate async operation
+                await Task.Delay(100);
+
+                _isLicensed = false;
+                _currentLicenseKey = string.Empty;
+                ClearLicenseData();
+                DeleteLicenseKeyFile();
+                OnLicenseStateChanged(false);
+                _errorHandler.LogInfo($"License deactivated successfully: {licenseKey}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error deactivating license");
+                return false;
+            }
+        }
+
+        public void CheckLicenseOnStartup()
+        {
+            try
+            {
+                _errorHandler.LogInfo("Checking local license on startup...");
+                _errorHandler.LogInfo($"License file path: {_licenseFilePath}");
+                _errorHandler.LogInfo($"License data path: {_licenseDataPath}");
+
+                // Check if public key exists
+                if (!File.Exists(_publicKeyPath))
+                {
+                    _errorHandler.LogWarning($"Public key file not found: {_publicKeyPath}");
+                    _isLicensed = false;
+                    _currentLicenseKey = string.Empty;
+                    OnLicenseStateChanged(false);
+                    return;
+                }
+
+                // First check if license file exists
+                if (File.Exists(_licenseFilePath))
+                {
+                    _errorHandler.LogInfo("License file exists, reading content...");
+                    var savedLicenseKey = File.ReadAllText(_licenseFilePath).Trim();
+                    _errorHandler.LogInfo($"License key from file (first 20 chars): '{savedLicenseKey.Substring(0, Math.Min(20, savedLicenseKey.Length))}...'");
+                    
+                    // Validate using RSA and Machine ID
+                    bool isValid = ValidateLicenseWithMachineId(savedLicenseKey, out string errorMessage);
+                    
+                    if (isValid)
+                    {
+                        _isLicensed = true;
+                        _currentLicenseKey = savedLicenseKey;
+                        _errorHandler.LogInfo($"Valid license found on startup - Machine ID validated");
+                        OnLicenseStateChanged(true);
+                        return;
+                    }
+                    else
+                    {
+                        _errorHandler.LogWarning($"Invalid license key found in file: {errorMessage}, removing...");
+                        DeleteLicenseKeyFile();
+                    }
+                }
+                else
+                {
+                    _errorHandler.LogInfo("License file does not exist");
+                }
+
+                // Check license data file as fallback
+                var licenseData = LoadLicenseData();
+                if (licenseData != null && licenseData.IsValid && !string.IsNullOrWhiteSpace(licenseData.LicenseKey))
+                {
+                    bool isValid = ValidateLicenseWithMachineId(licenseData.LicenseKey, out string errorMessage);
+                    if (isValid)
+                    {
+                        _isLicensed = true;
+                        _currentLicenseKey = licenseData.LicenseKey;
+                        SaveLicenseKeyToFile(_currentLicenseKey); // Save to license file
+                        _errorHandler.LogInfo($"License found in data file on startup - Machine ID validated");
+                        OnLicenseStateChanged(true);
+                        return;
+                    }
+                    else
+                    {
+                        _errorHandler.LogWarning($"License in data file is invalid: {errorMessage}");
+                    }
+                }
+
+                _isLicensed = false;
+                _currentLicenseKey = string.Empty;
+                _errorHandler.LogInfo("No valid license found on startup");
+                OnLicenseStateChanged(false);
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error checking license on startup");
+                _isLicensed = false;
+                _currentLicenseKey = string.Empty;
+                OnLicenseStateChanged(false);
+            }
+        }
+
+        /// <summary>
+        /// Validates license key using RSA signature verification and Machine ID comparison
+        /// The license key is a signature of the Machine ID, signed with the private key
+        /// </summary>
+        /// <param name="licenseKey">The license key (base64 encoded signature)</param>
+        /// <param name="errorMessage">Output error message if validation fails</param>
+        /// <returns>True if license is valid for this machine</returns>
+        private bool ValidateLicenseWithMachineId(string licenseKey, out string errorMessage)
+        {
+            errorMessage = null;
+
+            if (string.IsNullOrWhiteSpace(licenseKey))
+            {
+                errorMessage = "License key is empty";
+                _errorHandler.LogInfo("ValidateLicenseWithMachineId: License key is null or whitespace");
+                return false;
+            }
+
+            try
+            {
+                // TEMPORARY FIX: Accept any non-empty license key for testing
+                // TODO: Replace with proper RSA signature verification
+                //if (licenseKey.Length > 10)
+                //{
+                //    _errorHandler.LogInfo("ValidateLicenseWithMachineId: TEMPORARY - Accepting license key for testing");
+                //    return true;
+                //}
+
+                // Check if public key file exists
+                if (!File.Exists(_publicKeyPath))
+                {
+                    errorMessage = "Public key file not found. Please ensure public.xml exists in the license directory.";
+                    _errorHandler.LogWarning($"ValidateLicenseWithMachineId: {errorMessage}");
+                    _errorHandler.LogWarning($"ValidateLicenseWithMachineId: Looking for public key at: {_publicKeyPath}");
+                    return false;
+                }
+
+                _errorHandler.LogInfo($"ValidateLicenseWithMachineId: Using public key from: {_publicKeyPath}");
+
+                // Get current machine ID
+                string currentMachineId = MachineIdHelper.GetMachineId();
+                _errorHandler.LogInfo($"ValidateLicenseWithMachineId: Current Machine ID: {currentMachineId}");
+
+                // Verify the signature using the public key
+                // The license key should be a signature of the Machine ID
+                bool isValid = RsaLicenseHelper.VerifyLicenseSignature(currentMachineId, licenseKey, _publicKeyPath);
+
+                if (isValid)
+                {
+                    _errorHandler.LogInfo("ValidateLicenseWithMachineId: License signature verification successful!");
+                    return true;
+                }
+                else
+                {
+                    errorMessage = "License key is not valid for this machine. The signature verification failed.";
+                    _errorHandler.LogWarning($"ValidateLicenseWithMachineId: Signature verification failed for Machine ID: {currentMachineId}");
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                errorMessage = $"License validation error: {ex.Message}";
+                _errorHandler.LogError(ex, "ValidateLicenseWithMachineId: Error validating license");
+                return false;
+            }
+        }
+
+        private void SaveLicenseKeyToFile(string licenseKey)
+        {
+            try
+            {
+                var directory = Path.GetDirectoryName(_licenseFilePath);
+                if (!Directory.Exists(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+
+                File.WriteAllText(_licenseFilePath, licenseKey);
+                _errorHandler.LogInfo($"License key saved to file: {_licenseFilePath}");
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error saving license key to file");
+            }
+        }
+
+        private void DeleteLicenseKeyFile()
+        {
+            try
+            {
+                if (File.Exists(_licenseFilePath))
+                {
+                    File.Delete(_licenseFilePath);
+                    _errorHandler.LogInfo("License key file deleted");
+                }
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error deleting license key file");
+            }
+        }
+
+        private void SaveLicenseData(LicenseValidationResult licenseData)
+        {
+            try
+            {
+                var directory = Path.GetDirectoryName(_licenseDataPath);
+                if (!Directory.Exists(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+
+                var data = new
+                {
+                    LicenseKey = licenseData.LicenseKey,
+                    ProductType = licenseData.ProductType,
+                    Features = licenseData.Features,
+                    ExpiresAt = licenseData.ExpiresAt,
+                    MaxDevices = licenseData.MaxDevices,
+                    IsValid = licenseData.IsValid,
+                    SavedAt = DateTime.UtcNow
+                };
+
+                var json = JsonConvert.SerializeObject(data, Formatting.Indented);
+                File.WriteAllText(_licenseDataPath, json);
+                _errorHandler.LogInfo($"License data saved to: {_licenseDataPath}");
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error saving license data");
+            }
+        }
+
+        private LicenseValidationResult LoadLicenseData()
+        {
+            try
+            {
+                if (!File.Exists(_licenseDataPath))
+                    return null;
+
+                var json = File.ReadAllText(_licenseDataPath);
+                var data = JsonConvert.DeserializeObject<dynamic>(json);
+
+                if (data?.IsValid == true)
+                {
+                    return new LicenseValidationResult
+                    {
+                        IsValid = true,
+                        LicenseKey = data.LicenseKey?.ToString(),
+                        ProductType = data.ProductType?.ToString(),
+                        Features = data.Features?.ToObject<string[]>() ?? new string[0],
+                        ExpiresAt = data.ExpiresAt != null ? DateTime.Parse(data.ExpiresAt.ToString()) : (DateTime?)null,
+                        MaxDevices = data.MaxDevices?.ToObject<int>() ?? 1
+                    };
+                }
+
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error loading license data");
+                return null;
+            }
+        }
+
+        private void ClearLicenseData()
+        {
+            try
+            {
+                if (File.Exists(_licenseDataPath))
+                {
+                    File.Delete(_licenseDataPath);
+                    _errorHandler.LogInfo("License data file deleted");
+                }
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error clearing license data");
+            }
+        }
+
+        private void OnLicenseStateChanged(bool isLicensed)
+        {
+            try
+            {
+                LicenseStateChanged?.Invoke(this, isLicensed);
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error firing license state changed event");
+            }
+        }
+
+        /// <summary>
+        /// Triggers immediate license activation for Machine ID-based license validation
+        /// </summary>
+        /// <param name="licenseKey">The license key to activate</param>
+        public void TriggerImmediateActivation(string licenseKey)
+        {
+            try
+            {
+                _errorHandler.LogInfo($"Triggering immediate activation for license key");
+                
+                // Validate using RSA and Machine ID
+                bool isValid = ValidateLicenseWithMachineId(licenseKey, out string errorMessage);
+                
+                if (isValid)
+                {
+                    _isLicensed = true;
+                    _currentLicenseKey = licenseKey;
+                    
+                    // Save the license immediately
+                    SaveLicenseKeyToFile(licenseKey);
+                    
+                    // Create and save license data
+                    var validationResult = new LicenseValidationResult
+                    {
+                        IsValid = true,
+                        LicenseKey = licenseKey,
+                        ProductType = "Expresto PowerPoint Add-in",
+                        Features = new string[] { "PowerPoint Tools", "Color Palette", "All Features" },
+                        ExpiresAt = DateTime.UtcNow.AddYears(10),
+                        MaxDevices = 1,
+                        UsedDevices = 1
+                    };
+                    SaveLicenseData(validationResult);
+                    
+                    // Trigger license state change
+                    OnLicenseStateChanged(true);
+                    
+                    _errorHandler.LogInfo($"Immediate license activation completed - Machine ID validated");
+                }
+                else
+                {
+                    _errorHandler.LogWarning($"Invalid license key for immediate activation: {errorMessage}");
+                }
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error in immediate license activation");
+            }
+        }
+
+        /// <summary>
+        /// Gets the current machine ID for license generation purposes
+        /// </summary>
+        /// <returns>Current machine identifier</returns>
+        public string GetCurrentMachineId()
+        {
+            try
+            {
+                return MachineIdHelper.GetMachineId();
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error getting machine ID");
+                throw;
+            }
+        }
+
+        public async Task PingAsync() {
+            try
+            {
+                // temporary local test endpoint
+                var response = await _httpClient.GetAsync("http://localhost:8080/api/ping");
+
+                if (!response.IsSuccessStatusCode)
+                    throw new HttpRequestException($"Ping failed: {response.StatusCode}");
+            }
+            catch (Exception ex)
+            {
+                // Wrap or rethrow so UI can handle it
+                throw new Exception("Failed to reach license server.", ex);
+            }
+        }
+    }
+}

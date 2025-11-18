@@ -1,0 +1,406 @@
+using my_addin.Core;
+using my_addin.Models;
+using my_addin.Utils;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading.Tasks;
+
+namespace my_addin.Services
+{
+    /// <summary>
+    /// Validates a short license_key by resolving its signature from the server and verifying it against Machine ID.
+    /// Caches signature locally for offline verification on startup.
+    /// </summary>
+    public class LocalLicenseService : ILicenseService
+    {
+        private readonly IErrorHandlerService _errorHandler;
+        private bool _isLicensed;
+        private string _currentLicenseKey;
+        private readonly string _licenseDataPath;
+        private readonly string _licenseFilePath;
+        private readonly string _publicKeyPath;
+
+        public bool IsLicensed => _isLicensed;
+        public string CurrentLicenseKey => _currentLicenseKey;
+
+        public event EventHandler<bool> LicenseStateChanged;
+
+        private readonly HttpClient _httpClient;
+
+        // Default to HTTPS; can be overridden by ENV: Expresto_LICENSE_API
+        private readonly string _apiBase;
+
+        public LocalLicenseService(IErrorHandlerService errorHandler)
+        {
+            _errorHandler = errorHandler ?? throw new ArgumentNullException(nameof(errorHandler));
+
+            // ---- Paths
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "Expresto", "PowerPointAddIn");
+
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+            _licenseDataPath = Path.Combine(dir, "license.json"); // signature cached here
+            _licenseFilePath = Path.Combine(dir, "license.key");  // last license key
+            _publicKeyPath = Path.Combine(dir, "public.xml");   // RSA public key XML
+
+            // ---- Base URL (allow override by env var)
+            _apiBase = (Environment.GetEnvironmentVariable("Expresto_LICENSE_API") ?? "https://localhost/api").TrimEnd('/');
+
+            // ---- Enforce TLS 1.2 on .NET Framework (safe no-op on .NET Core+)
+            try
+            {
+#pragma warning disable SYSLIB0039
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+#pragma warning restore SYSLIB0039
+            }
+            catch { /* ignore */ }
+
+            // ---- HttpClient (bypass self-signed certs in DEBUG only)
+#if DEBUG
+            var handler = new HttpClientHandler
+            {
+                ServerCertificateCustomValidationCallback = (msg, cert, chain, errors) => true
+            };
+            _httpClient = new HttpClient(handler);
+#else
+            _httpClient = new HttpClient();
+#endif
+            _httpClient.Timeout = TimeSpan.FromSeconds(10);
+
+            _isLicensed = false;
+            _currentLicenseKey = string.Empty;
+
+            _errorHandler.LogInfo($"License API base: {_apiBase}");
+        }
+
+        public async Task<LicenseValidationResult> ValidateLicenseAsync(string licenseKey)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(licenseKey))
+                    return Fail("License key cannot be empty.");
+
+                licenseKey = licenseKey.Trim().ToUpperInvariant();
+                _errorHandler.LogInfo($"Validating key {Preview(licenseKey)} via /license/sinature");
+
+                // 1) Request signature from server (by key only)
+                var signature = await GetSignatureFromServerAsync(licenseKey);
+                if (string.IsNullOrWhiteSpace(signature))
+                    return Fail("Failed to retrieve signature from server. Check your internet connection.");
+
+                // 2) Verify signature locally against EXACT machine id string
+                var machineId = MachineIdHelper.GetMachineId().Trim().ToUpperInvariant();
+                if (!File.Exists(_publicKeyPath))
+                    return Fail("Public key not found (public.xml).");
+
+                bool ok = RsaLicenseHelper.VerifyLicenseSignature(machineId, signature, _publicKeyPath);
+                if (!ok)
+                    return Fail("Signature verification failed. This key is not valid for this machine.");
+
+                // 3) Persist for offline verification
+                var result = new LicenseValidationResult
+                {
+                    IsValid = true,
+                    LicenseKey = licenseKey,
+                    ProductType = "Expresto PowerPoint Add-in",
+                    Features = new[] { "PowerPoint Tools", "Color Palette", "All Features" },
+                    ExpiresAt = DateTime.UtcNow.AddYears(1),
+                    MaxDevices = 1,
+                    UsedDevices = 1
+                };
+
+                SaveLicenseData(result, signature);
+                SaveLicenseKeyToFile(licenseKey);
+
+                _isLicensed = true;
+                _currentLicenseKey = licenseKey;
+                OnLicenseStateChanged(true);
+
+                _errorHandler.LogInfo("License verified and cached for offline use.");
+                return result;
+            }
+            catch (TaskCanceledException ex)
+            {
+                _errorHandler.LogError(ex, "Timeout contacting /license/sinature");
+                return Fail("Network timeout contacting license server.");
+            }
+            catch (HttpRequestException ex)
+            {
+                _errorHandler.LogError(ex, "HTTP error contacting /license/sinature");
+                return Fail("Network error contacting license server.");
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Unexpected error during validation");
+                return Fail("Unexpected error during validation.");
+            }
+        }
+
+        /// <summary>
+        /// POST {base}/license/sinature  { license_key }  -> { success, signature } or { signature } or { data: { signature } }
+        /// </summary>
+        private async Task<string> GetSignatureFromServerAsync(string licenseKey)
+        {
+            var url = $"{_apiBase}/license/sinature"; // NOTE: your endpoint spelling retained
+            var body = new { license_key = licenseKey };
+            var json = JsonConvert.SerializeObject(body);
+            var content = new StringContent(json, Encoding.UTF8, "application/json");
+
+            _errorHandler.LogInfo($"POST {url}");
+            using var req = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+            using var resp = await _httpClient.SendAsync(req);
+
+            var respBody = await resp.Content.ReadAsStringAsync();
+            _errorHandler.LogInfo($"Response {(int)resp.StatusCode} {resp.ReasonPhrase}: {Truncate(respBody, 512)}");
+
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            // Accept flexible shapes
+            try
+            {
+                var token = JToken.Parse(respBody);
+
+                // { "signature": "..." }
+                var sig = token["signature"]?.ToString();
+                if (!string.IsNullOrWhiteSpace(sig)) return sig;
+
+                // { "success": true, "signature": "..." }
+                if ((token["success"]?.Type == JTokenType.Boolean && token["success"]!.Value<bool>()) &&
+                    !string.IsNullOrWhiteSpace(token["signature"]?.ToString()))
+                    return token["signature"]!.ToString();
+
+                // { "data": { "signature": "..." } }
+                var dataSig = token["data"]?["signature"]?.ToString();
+                if (!string.IsNullOrWhiteSpace(dataSig)) return dataSig;
+
+                // Laravel style: { "success": true, "data": { "signature": "..." } }
+                if ((token["success"]?.Type == JTokenType.Boolean && token["success"]!.Value<bool>()) &&
+                    !string.IsNullOrWhiteSpace(token["data"]?["signature"]?.ToString()))
+                    return token["data"]!["signature"]!.ToString();
+
+                // Fallback: treat raw string as signature (if API ever returned plain text)
+                if (token.Type == JTokenType.String)
+                    return token.Value<string>();
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogWarning($"Non-JSON or unexpected JSON: {ex.Message}. Trying raw body as signature.");
+                if (!string.IsNullOrWhiteSpace(respBody))
+                    return respBody.Trim();
+            }
+
+            _errorHandler.LogWarning("Signature not found in response payload.");
+            return null;
+        }
+
+        public async Task<bool> ActivateLicenseAsync(string licenseKey)
+        {
+            var res = await ValidateLicenseAsync(licenseKey);
+            return res.IsValid;
+        }
+
+        public async Task<bool> DeactivateLicenseAsync(string licenseKey)
+        {
+            try
+            {
+                _errorHandler.LogInfo($"Deactivating license {Preview(licenseKey)}");
+                await Task.Delay(20);
+
+                _isLicensed = false;
+                _currentLicenseKey = string.Empty;
+
+                ClearLicenseData();
+                DeleteLicenseKeyFile();
+
+                OnLicenseStateChanged(false);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Deactivate failed");
+                return false;
+            }
+        }
+
+        private void ClearLicenseData()
+        {
+            try
+            {
+                if (File.Exists(_licenseDataPath))
+                {
+                    File.Delete(_licenseDataPath);
+                    _errorHandler.LogInfo("License data file deleted");
+                }
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Error clearing license data");
+            }
+        }
+
+        public void CheckLicenseOnStartup()
+        {
+            try
+            {
+                if (!File.Exists(_publicKeyPath))
+                {
+                    _errorHandler.LogWarning("public.xml missing; cannot check offline.");
+                    SetLicensed(false, null);
+                    return;
+                }
+
+                var data = LoadLicenseData();
+                if (data == null || !data.IsValid || string.IsNullOrWhiteSpace(data.LicenseKey))
+                {
+                    SetLicensed(false, null);
+                    return;
+                }
+
+                string signature = GetStoredSignature();
+                if (string.IsNullOrWhiteSpace(signature))
+                {
+                    SetLicensed(false, null);
+                    return;
+                }
+
+                var machineId = MachineIdHelper.GetMachineId().Trim().ToUpperInvariant();
+                bool ok = RsaLicenseHelper.VerifyLicenseSignature(machineId, signature, _publicKeyPath);
+
+                SetLicensed(ok, ok ? data.LicenseKey : null);
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "Startup license check error");
+                SetLicensed(false, null);
+            }
+        }
+
+        public string GetCurrentMachineId()
+        {
+            return MachineIdHelper.GetMachineId();
+        }
+
+        public async Task PingAsync()
+        {
+            var url = $"{_apiBase}/ping";
+            _errorHandler.LogInfo($"GET {url}");
+            var r = await _httpClient.GetAsync(url);
+            r.EnsureSuccessStatusCode();
+        }
+
+        // ---------- helpers ----------
+
+        private LicenseValidationResult Fail(string msg)
+            => new LicenseValidationResult { IsValid = false, ErrorMessage = msg };
+
+        private void SetLicensed(bool yes, string key)
+        {
+            _isLicensed = yes;
+            _currentLicenseKey = key ?? string.Empty;
+            OnLicenseStateChanged(yes);
+        }
+
+        private void OnLicenseStateChanged(bool isLicensed)
+        {
+            try { LicenseStateChanged?.Invoke(this, isLicensed); }
+            catch (Exception ex) { _errorHandler.LogError(ex, "LicenseStateChanged error"); }
+        }
+
+        private void SaveLicenseKeyToFile(string licenseKey)
+        {
+            try
+            {
+                var dir = Path.GetDirectoryName(_licenseFilePath);
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(_licenseFilePath, licenseKey ?? string.Empty);
+            }
+            catch (Exception ex) { _errorHandler.LogError(ex, "SaveLicenseKeyToFile error"); }
+        }
+
+        private void DeleteLicenseKeyFile()
+        {
+            try { if (File.Exists(_licenseFilePath)) File.Delete(_licenseFilePath); }
+            catch (Exception ex) { _errorHandler.LogError(ex, "DeleteLicenseKeyFile error"); }
+        }
+
+        private void SaveLicenseData(LicenseValidationResult licenseData, string signatureB64)
+        {
+            try
+            {
+                var dir = Path.GetDirectoryName(_licenseDataPath);
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+                var data = new
+                {
+                    LicenseKey = licenseData.LicenseKey,
+                    Signature = signatureB64,
+                    ProductType = licenseData.ProductType,
+                    Features = licenseData.Features,
+                    ExpiresAt = licenseData.ExpiresAt,
+                    MaxDevices = licenseData.MaxDevices,
+                    IsValid = licenseData.IsValid,
+                    SavedAt = DateTime.UtcNow
+                };
+
+                File.WriteAllText(_licenseDataPath, JsonConvert.SerializeObject(data, Formatting.Indented));
+            }
+            catch (Exception ex) { _errorHandler.LogError(ex, "SaveLicenseData error"); }
+        }
+
+        private LicenseValidationResult LoadLicenseData()
+        {
+            try
+            {
+                if (!File.Exists(_licenseDataPath)) return null;
+                dynamic data = JsonConvert.DeserializeObject(File.ReadAllText(_licenseDataPath));
+                if (data?.IsValid == true)
+                {
+                    return new LicenseValidationResult
+                    {
+                        IsValid = true,
+                        LicenseKey = data.LicenseKey?.ToString(),
+                        ProductType = data.ProductType?.ToString(),
+                        Features = data.Features?.ToObject<string[]>() ?? Array.Empty<string>(),
+                        ExpiresAt = data.ExpiresAt != null ? DateTime.Parse((string)data.ExpiresAt) : (DateTime?)null,
+                        MaxDevices = data.MaxDevices?.ToObject<int>() ?? 1
+                    };
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "LoadLicenseData error");
+                return null;
+            }
+        }
+
+        private string GetStoredSignature()
+        {
+            try
+            {
+                if (!File.Exists(_licenseDataPath)) return null;
+                dynamic data = JsonConvert.DeserializeObject(File.ReadAllText(_licenseDataPath));
+                return data?.Signature?.ToString();
+            }
+            catch (Exception ex)
+            {
+                _errorHandler.LogError(ex, "GetStoredSignature error");
+                return null;
+            }
+        }
+
+        private string Preview(string s) =>
+            string.IsNullOrEmpty(s) ? "<empty>" : (s.Length <= 8 ? s : s.Substring(0, 8) + "�");
+
+        private string Truncate(string s, int n) =>
+            string.IsNullOrEmpty(s) ? s : (s.Length <= n ? s : s.Substring(0, n) + " �");
+    }
+}
